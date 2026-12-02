@@ -104,8 +104,12 @@ describe('reconexão segura do OneDrive', () => {
     assert.match(workflow, /patch-matrix-remote\.mjs/);
     assert.doesNotMatch(workflow, /openpyxl/);
     assert.match(patchScript, /callSyncFunction\("prepare_matrix_patch"\)/);
-    assert.match(patchScript, /callSyncFunction\("apply_matrix_patch"\)/);
-    assert.ok(patchScript.indexOf('callSyncFunction("prepare_matrix_patch")') < patchScript.indexOf('callSyncFunction("apply_matrix_patch")'));
+    assert.match(patchScript, /callSyncFunction\("apply_matrix_patch",/);
+    assert.ok(patchScript.indexOf('callSyncFunction("prepare_matrix_patch")') < patchScript.indexOf('callSyncFunction("apply_matrix_patch",'));
+    assert.match(patchScript, /batchStart \+= 10/);
+    assert.match(patchScript, /batch_start: batchStart, batch_size: 10/);
+    assert.match(syncFunction, /Math\.min\(Math\.max\(batchSize, 1\), 10\)/);
+    assert.match(syncFunction, /rows\.slice\(safeStart, safeStart \+ safeSize\)/);
     assert.doesNotMatch(patchScript, /spawnSync|openpyxl|Content-Range|uploadUrl/);
     assert.match(patchScript, /parsePortalWorkbook/);
     assert.match(patchScript, /\["PRODUTOS"\]/);

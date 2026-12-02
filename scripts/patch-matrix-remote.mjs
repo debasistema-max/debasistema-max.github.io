@@ -23,9 +23,9 @@ async function updateJob(patch) {
   if (!response.ok) throw new Error(`Falha ao atualizar a solicitacao (${response.status}).`);
 }
 
-async function callSyncFunction(action) {
+async function callSyncFunction(action, extra = {}) {
   const response = await fetch(`${supabaseUrl}/functions/v1/sync-onedrive`, {
-    method: "POST", headers, body: JSON.stringify({ action, job_id: jobId }),
+    method: "POST", headers, body: JSON.stringify({ action, job_id: jobId, ...extra }),
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok || result?.error || !result?.data) {
@@ -46,6 +46,8 @@ async function importDataset(dataset, sourceName) {
 }
 
 let prepared = null;
+let originalSummary = null;
+let patchRows = [];
 try {
   const jobResponse = await fetch(
     `${supabaseUrl}/rest/v1/sync_jobs?id=eq.${encodeURIComponent(jobId)}&select=id,status,summary`,
@@ -53,14 +55,22 @@ try {
   );
   if (!jobResponse.ok) throw new Error(`Solicitacao indisponivel (${jobResponse.status}).`);
   const [job] = await jobResponse.json();
-  const patchRows = job?.summary?.operation === "MATRIX_PATCH" ? job.summary.rows : null;
+  originalSummary = job?.summary || null;
+  patchRows = originalSummary?.operation === "MATRIX_PATCH" ? originalSummary.rows : null;
   if (!job || job.status !== "SOLICITADO" || !Array.isArray(patchRows) || !patchRows.length) {
     throw new Error("Solicitacao de matriz invalida ou ja processada.");
   }
 
   await updateJob({ status: "EM_EXECUCAO", started_at: new Date().toISOString(), finished_at: null, error_message: null });
   prepared = await callSyncFunction("prepare_matrix_patch");
-  const applied = await callSyncFunction("apply_matrix_patch");
+  const applied = { rows_updated: 0, rows_added: 0, sheet_rows_updated: 0 };
+  for (let batchStart = 0; batchStart < patchRows.length; batchStart += 10) {
+    const batch = await callSyncFunction("apply_matrix_patch", { batch_start: batchStart, batch_size: 10 });
+    applied.rows_updated += Number(batch.rows_updated || 0);
+    applied.rows_added += Number(batch.rows_added || 0);
+    applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
+    console.log(`MATRIZ: lote ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${patchRows.length} concluido.`);
+  }
 
   const fileResponse = await fetch(`${supabaseUrl}/functions/v1/sync-onedrive`, {
     method: "POST", headers, body: JSON.stringify({ action: "download", job_id: jobId }),
@@ -103,7 +113,9 @@ try {
     await updateJob({
       status: "FALHOU",
       summary: {
+        ...(originalSummary || {}),
         operation: "MATRIX_PATCH",
+        ...(patchRows.length ? { rows: patchRows } : {}),
         ...(prepared?.backup_name ? { backup_name: prepared.backup_name, backup_folder: prepared.backup_folder } : {}),
       },
       error_message: message.slice(0, 1000), source_download_url: null, finished_at: new Date().toISOString(),

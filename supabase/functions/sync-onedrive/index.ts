@@ -38,6 +38,8 @@ type MatrixPatchRow = {
 type SyncRequest = {
   action?: "dispatch" | "dispatch_photos" | "check" | "download" | "prepare_manual_sync" | "validate_matrix" | "inspect_matrix_recovery" | "prepare_matrix_patch" | "apply_matrix_patch" | "connect_start" | "connect_complete" | "patch_matrix";
   job_id?: string;
+  batch_start?: number;
+  batch_size?: number;
   retry_failed?: boolean;
   device_code?: string;
   rows?: MatrixPatchRow[];
@@ -1015,7 +1017,12 @@ async function securePrepareMatrixPatch(req: Request, jobId: string): Promise<Re
   return { backup_name: backupName, backup_folder: BACKUP_FOLDER_NAME };
 }
 
-async function secureApplyMatrixPatch(req: Request, jobId: string): Promise<Record<string, unknown>> {
+async function secureApplyMatrixPatch(
+  req: Request,
+  jobId: string,
+  batchStart: number,
+  batchSize: number,
+): Promise<Record<string, unknown>> {
   if (!(await hasServiceRole(req))) throw new Error("Acesso de backend obrigatorio.");
   if (!/^[0-9a-f-]{36}$/i.test(jobId)) throw new Error("Solicitacao invalida.");
   const admin = createClient(requiredEnv("SUPABASE_URL"), requiredEnv("SUPABASE_SERVICE_ROLE_KEY"), {
@@ -1027,9 +1034,20 @@ async function secureApplyMatrixPatch(req: Request, jobId: string): Promise<Reco
     || !Array.isArray(summary.rows) || !summary.rows.length || !summary.backup_name) {
     throw new Error("Solicitacao indisponivel para alteracao segura.");
   }
-  const result = await applyMatrixWorkbookChanges(summary.rows as MatrixPatchRow[]);
+  const rows = summary.rows as MatrixPatchRow[];
+  const safeStart = Number.isInteger(batchStart) && batchStart >= 0 ? batchStart : 0;
+  const safeSize = Number.isInteger(batchSize) ? Math.min(Math.max(batchSize, 1), 10) : 10;
+  const batchRows = rows.slice(safeStart, safeStart + safeSize);
+  if (!batchRows.length) throw new Error("Lote de alteracao vazio ou fora do limite.");
+  const result = await applyMatrixWorkbookChanges(batchRows);
+  const nextStart = safeStart + batchRows.length;
   return {
     ...result,
+    batch_start: safeStart,
+    batch_size: batchRows.length,
+    total_rows: rows.length,
+    next_start: nextStart,
+    has_more: nextStart < rows.length,
     backup_name: String(summary.backup_name),
     backup_folder: String(summary.backup_folder || BACKUP_FOLDER_NAME),
   };
@@ -1058,7 +1076,12 @@ Deno.serve(async (req) => {
       return jsonResponse(req, { data: await securePrepareMatrixPatch(req, String(input.job_id || "")) });
     }
     if (input.action === "apply_matrix_patch") {
-      return jsonResponse(req, { data: await secureApplyMatrixPatch(req, String(input.job_id || "")) });
+      return jsonResponse(req, { data: await secureApplyMatrixPatch(
+        req,
+        String(input.job_id || ""),
+        Number(input.batch_start ?? 0),
+        Number(input.batch_size ?? 10),
+      ) });
     }
 
     const { user } = await requireAdmin(req);
