@@ -41,6 +41,7 @@ type SyncRequest = {
   batch_start?: number;
   batch_size?: number;
   retry_failed?: boolean;
+  recalculate?: boolean;
   device_code?: string;
   rows?: MatrixPatchRow[];
 };
@@ -883,7 +884,26 @@ async function hasServiceRole(req: Request): Promise<boolean> {
   return !error;
 }
 
-async function secureWorkbookDownload(req: Request, jobId: string): Promise<Response> {
+async function recalculateWorkbook(token: string, itemId: string): Promise<void> {
+  const response = await fetchWithRetry(
+    `${GRAPH_ROOT}/items/${encodeURIComponent(itemId)}/workbook/application/calculate`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ calculationType: "Full" }),
+      signal: AbortSignal.timeout(75_000),
+    },
+    3,
+  );
+  if (!response.ok) {
+    const failure = await response.json().catch(() => ({}));
+    const code = String(failure?.error?.code || "erro").replace(/[^a-z0-9_.-]/gi, "");
+    throw new Error(`Excel Online nao recalculou a planilha (${response.status}, ${code}).`);
+  }
+  await response.body?.cancel().catch(() => {});
+}
+
+async function secureWorkbookDownload(req: Request, jobId: string, recalculate = false): Promise<Response> {
   if (!(await hasServiceRole(req))) return jsonResponse(req, { error: "Acesso de backend obrigatorio." }, 403);
   if (!/^[0-9a-f-]{36}$/i.test(jobId)) return jsonResponse(req, { error: "Solicitacao invalida." }, 400);
 
@@ -898,8 +918,13 @@ async function secureWorkbookDownload(req: Request, jobId: string): Promise<Resp
     return jsonResponse(req, { error: "Solicitacao indisponivel para download." }, 409);
   }
 
-  const token = await graphToken();
-  const item = await resolveWorkbook(token);
+  const token = await graphToken(recalculate);
+  let item = await resolveWorkbook(token);
+  if (recalculate) {
+    await recalculateWorkbook(token, item.id);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    item = await resolveWorkbook(token);
+  }
   if ((item.size ?? 0) <= 0 || (item.size ?? 0) > 20_000_000) throw new Error("Arquivo fora do limite permitido.");
   if (Number(job.source_size) !== Number(item.size)
     || String(job.source_modified || "") !== String(item.lastModifiedDateTime || "")) {
@@ -1184,7 +1209,7 @@ Deno.serve(async (req) => {
   try {
     const input = await req.json().catch(() => ({})) as SyncRequest;
     if (input.action === "download") {
-      return await secureWorkbookDownload(req, String(input.job_id || ""));
+      return await secureWorkbookDownload(req, String(input.job_id || ""), input.recalculate === true);
     }
     if (input.action === "prepare_manual_sync") {
       return jsonResponse(req, { data: await securePrepareManualSync(req) }, 201);

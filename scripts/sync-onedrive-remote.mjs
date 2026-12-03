@@ -89,14 +89,19 @@ try {
   const fileResponse = await fetch(`${supabaseUrl}/functions/v1/sync-onedrive`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ action: "download", job_id: jobId, retry_failed: job.status === "FALHOU" }),
+    body: JSON.stringify({
+      action: "download",
+      job_id: jobId,
+      retry_failed: job.status === "FALHOU",
+      recalculate: true,
+    }),
   });
   if (!fileResponse.ok) {
     const failure = await fileResponse.json().catch(() => ({}));
     throw new Error(failure.error || `Download seguro falhou (${fileResponse.status}).`);
   }
   const bytes = Buffer.from(await fileResponse.arrayBuffer());
-  if (bytes.length !== Number(job.source_size) || bytes.length > 20_000_000) {
+  if (!bytes.length || bytes.length > 20_000_000) {
     throw new Error("Arquivo baixado incompleto ou fora do limite.");
   }
   if (bytes.subarray(0, 4).join(",") !== "80,75,3,4") throw new Error("Conteudo XLSX invalido.");

@@ -95,6 +95,9 @@ describe('reconexão segura do OneDrive', () => {
     assert.match(syncFunction, /AbortSignal\.timeout\(25_000\)/);
     assert.match(syncFunction, /const isZip = signature\[0\] === 0x50/);
     assert.doesNotMatch(syncFunction, /bytes\.byteLength !== Number\(item\.size\)/);
+    assert.match(syncFunction, /workbook\/application\/calculate/);
+    assert.match(syncFunction, /calculationType: "Full"/);
+    assert.match(syncFunction, /input\.recalculate === true/);
     assert.match(syncFunction, /plan\.updates\.slice\(safeStart, safeStart \+ safeSize\)/);
     assert.match(syncFunction, /plan\.missing_rows\.slice\(safeStart, safeStart \+ safeSize\)/);
     assert.doesNotMatch(syncFunction, /graph\.microsoft\.com\/v1\.0\/\$batch/);
@@ -129,6 +132,9 @@ describe('reconexão segura do OneDrive', () => {
     assert.match(validateScript, /call\("inspect_matrix_recovery"\)/);
     assert.match(validateScript, /result\?\.data\?\.valid/);
     assert.match(workflow, /sync-onedrive-remote\.mjs/);
-    assert.match(readFileSync(new URL('../scripts/sync-onedrive-remote.mjs', import.meta.url), 'utf8'), /action: "prepare_manual_sync"/);
+    const syncScript = readFileSync(new URL('../scripts/sync-onedrive-remote.mjs', import.meta.url), 'utf8');
+    assert.match(syncScript, /action: "prepare_manual_sync"/);
+    assert.match(syncScript, /recalculate: true/);
+    assert.doesNotMatch(syncScript, /bytes\.length !== Number\(job\.source_size\)/);
   });
 });
