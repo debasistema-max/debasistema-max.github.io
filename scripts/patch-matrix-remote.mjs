@@ -57,19 +57,25 @@ try {
   const [job] = await jobResponse.json();
   originalSummary = job?.summary || null;
   patchRows = originalSummary?.operation === "MATRIX_PATCH" ? originalSummary.rows : null;
-  if (!job || job.status !== "SOLICITADO" || !Array.isArray(patchRows) || !patchRows.length) {
+  if (!job || !["SOLICITADO", "FALHOU"].includes(job.status) || !Array.isArray(patchRows) || !patchRows.length) {
     throw new Error("Solicitacao de matriz invalida ou ja processada.");
   }
 
   await updateJob({ status: "EM_EXECUCAO", started_at: new Date().toISOString(), finished_at: null, error_message: null });
   prepared = await callSyncFunction("prepare_matrix_patch");
-  const applied = { rows_updated: 0, rows_added: 0, sheet_rows_updated: 0 };
-  for (let batchStart = 0; batchStart < patchRows.length; batchStart += 10) {
-    const batch = await callSyncFunction("apply_matrix_patch", { batch_start: batchStart, batch_size: 10 });
-    applied.rows_updated += Number(batch.rows_updated || 0);
+  const plan = await callSyncFunction("plan_matrix_patch");
+  const applied = { rows_updated: patchRows.length, rows_added: 0, sheet_rows_updated: 0 };
+  for (let batchStart = 0; batchStart < Number(plan.updates_count || 0); batchStart += 5) {
+    const batch = await callSyncFunction("apply_matrix_patch", { batch_start: batchStart, batch_size: 5 });
     applied.rows_added += Number(batch.rows_added || 0);
     applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
-    console.log(`MATRIZ: lote ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${patchRows.length} concluido.`);
+    console.log(`MATRIZ: alteracoes ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${plan.updates_count} concluidas.`);
+  }
+  for (let batchStart = 0; batchStart < Number(plan.missing_count || 0); batchStart += 5) {
+    const batch = await callSyncFunction("append_matrix_patch", { batch_start: batchStart, batch_size: 5 });
+    applied.rows_added += Number(batch.rows_added || 0);
+    applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
+    console.log(`MATRIZ: inclusoes ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${plan.missing_count} concluidas.`);
   }
 
   const fileResponse = await fetch(`${supabaseUrl}/functions/v1/sync-onedrive`, {

@@ -36,7 +36,7 @@ type MatrixPatchRow = {
   };
 };
 type SyncRequest = {
-  action?: "dispatch" | "dispatch_photos" | "check" | "download" | "prepare_manual_sync" | "validate_matrix" | "inspect_matrix_recovery" | "prepare_matrix_patch" | "apply_matrix_patch" | "connect_start" | "connect_complete" | "patch_matrix";
+  action?: "dispatch" | "dispatch_photos" | "check" | "download" | "prepare_manual_sync" | "validate_matrix" | "inspect_matrix_recovery" | "prepare_matrix_patch" | "plan_matrix_patch" | "apply_matrix_patch" | "append_matrix_patch" | "connect_start" | "connect_complete" | "patch_matrix";
   job_id?: string;
   batch_start?: number;
   batch_size?: number;
@@ -622,6 +622,17 @@ async function createWorkbookBackup(token: string, target: { item: GraphItem; fo
 }
 
 type WorkbookUpdate = { address: string; values: (string | number | null)[] };
+type MatrixWorkbookPlan = {
+  item_id: string;
+  sheet_name: string;
+  headers: string[];
+  base_row: number;
+  base_column: number;
+  last_data_offset: number;
+  requested_rows: number;
+  updates: WorkbookUpdate[];
+  missing_rows: MatrixPatchRow[];
+};
 
 async function applyWorkbookUpdates(
   token: string,
@@ -629,41 +640,45 @@ async function applyWorkbookUpdates(
   sheetName: string,
   updates: WorkbookUpdate[],
 ): Promise<void> {
-  let pending = [...updates];
-  let lastStatus = 500;
-  for (let attempt = 0; attempt < 4 && pending.length; attempt += 1) {
-    const batchResponse = await fetchWithRetry("https://graph.microsoft.com/v1.0/$batch", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ requests: pending.map((update, index) => ({
-        id: String(index + 1), method: "PATCH",
-        url: `/me/drive/items/${itemId}/workbook/worksheets/${sheetName}/range(address='${update.address}')`,
-        headers: { "Content-Type": "application/json" }, body: { values: [update.values] },
-      })) }),
-    });
-    const batch = await batchResponse.json().catch(() => ({}));
-    if (!batchResponse.ok || !Array.isArray(batch.responses)) {
-      throw new Error(`Microsoft recusou o lote de alteracoes (${batchResponse.status}).`);
+  for (const update of updates) {
+    let completed = false;
+    let lastStatus = 500;
+    for (let attempt = 0; attempt < 3 && !completed; attempt += 1) {
+      try {
+        const response = await fetch(
+          `${GRAPH_ROOT}/items/${encodeURIComponent(itemId)}/workbook/worksheets/${encodeURIComponent(sheetName)}/range(address='${update.address}')`,
+          {
+            method: "PATCH",
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ values: [update.values] }),
+            signal: AbortSignal.timeout(25_000),
+          },
+        );
+        lastStatus = response.status;
+        if (response.ok) {
+          await response.body?.cancel().catch(() => {});
+          completed = true;
+          continue;
+        }
+        const failure = await response.json().catch(() => ({}));
+        if (response.status === 401 || response.status === 403) {
+          throw new Error("Permissao de escrita ausente. Reconecte o OneDrive no painel.");
+        }
+        if (!RETRYABLE_BATCH_STATUS.has(response.status)) {
+          const code = String(failure?.error?.code || "erro").replace(/[^a-z0-9_.-]/gi, "");
+          throw new Error(`Falha ao atualizar uma linha da matriz (${response.status}, ${code}).`);
+        }
+      } catch (error) {
+        if (error instanceof Error && /Permissao de escrita|Falha ao atualizar/.test(error.message)) throw error;
+        lastStatus = 408;
+      }
+      if (!completed && attempt < 2) await new Promise((resolve) => setTimeout(resolve, 750 * (2 ** attempt)));
     }
-    const responses = new Map(batch.responses.map((entry: { id?: string; status?: number }) => [String(entry.id || ""), entry]));
-    const retry: WorkbookUpdate[] = [];
-    for (let index = 0; index < pending.length; index += 1) {
-      const status = Number(responses.get(String(index + 1))?.status || 500);
-      if (status >= 200 && status < 300) continue;
-      lastStatus = status;
-      if (status === 401 || status === 403) throw new Error("Permissao de escrita ausente. Reconecte o OneDrive no painel.");
-      if (!RETRYABLE_BATCH_STATUS.has(status)) throw new Error(`Falha ao atualizar uma linha da matriz (${status}).`);
-      retry.push(pending[index]);
-    }
-    pending = retry;
-    if (pending.length && attempt < 3) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(750 * (2 ** attempt), 6_000)));
-    }
+    if (!completed) throw new Error(`Falha temporaria ao atualizar uma linha da matriz (${lastStatus}). Tente novamente.`);
   }
-  if (pending.length) throw new Error(`Falha temporaria ao atualizar ${pending.length} linha(s) da matriz (${lastStatus}). Tente novamente.`);
 }
 
-async function applyMatrixWorkbookChanges(rows: MatrixPatchRow[]): Promise<Record<string, unknown>> {
+async function buildMatrixWorkbookPlan(rows: MatrixPatchRow[]): Promise<MatrixWorkbookPlan> {
   const sanitized = sanitizeMatrixRows(rows);
   const token = await graphToken(true);
   const target = await resolveWorkbookTarget(token);
@@ -748,31 +763,58 @@ async function applyMatrixWorkbookChanges(rows: MatrixPatchRow[]): Promise<Recor
       });
     });
 
-    let rowsAdded = 0;
-    if (missingRows.length) {
-      const rowsNeedingSap = missingRows.filter((row) => !String(appendDataValues(row).description || "").trim());
-      const [table, sapDefaults] = await Promise.all([
-        findMatrixTable(token, itemId, sheetName),
-        rowsNeedingSap.length
-          ? loadSapMatrixDefaults(token, itemId, rowsNeedingSap.map((row) => String(row.code)))
-          : Promise.resolve(new Map<string, Record<string, string | number>>()),
-      ]);
-      rowsAdded = table
-        ? await addMatrixTableRows(token, itemId, table, missingRows, sapDefaults)
-        : await addMatrixRangeRows(token, itemId, sheetName, headers, baseRow, baseColumn, lastDataOffset, missingRows, sapDefaults);
-    }
-    for (let start = 0; start < updates.length; start += 10) {
-      await applyWorkbookUpdates(token, itemId, sheetName, updates.slice(start, start + 10));
-    }
     return {
-      updated: true,
-      rows_updated: sanitized.length,
-      sheet_rows_updated: updates.length + rowsAdded,
-      rows_added: rowsAdded,
+      item_id: String(target.item.id),
+      sheet_name: "MATRIZ",
+      headers,
+      base_row: baseRow,
+      base_column: baseColumn,
+      last_data_offset: lastDataOffset,
+      requested_rows: sanitized.length,
+      updates,
+      missing_rows: missingRows,
     };
   } catch (error) {
     throw new Error(errorMessage(error));
   }
+}
+
+async function applyMatrixPlanUpdates(plan: MatrixWorkbookPlan, updates: WorkbookUpdate[]): Promise<number> {
+  if (!updates.length) return 0;
+  const token = await graphToken(true);
+  const target = await resolveWorkbookTarget(token);
+  if (String(target.item.id) !== String(plan.item_id)) throw new Error("A planilha MATRIZ foi substituida durante a operacao.");
+  await applyWorkbookUpdates(token, String(target.item.id), plan.sheet_name, updates);
+  return updates.length;
+}
+
+async function appendMatrixPlanRows(plan: MatrixWorkbookPlan, rows: MatrixPatchRow[], startOffset: number): Promise<number> {
+  if (!rows.length) return 0;
+  const token = await graphToken(true);
+  const target = await resolveWorkbookTarget(token);
+  if (String(target.item.id) !== String(plan.item_id)) throw new Error("A planilha MATRIZ foi substituida durante a operacao.");
+  const itemId = encodeURIComponent(String(target.item.id));
+  const sheetName = encodeURIComponent(plan.sheet_name);
+  const rowsNeedingSap = rows.filter((row) => !String(appendDataValues(row).description || "").trim());
+  const [table, sapDefaults] = await Promise.all([
+    findMatrixTable(token, itemId, sheetName),
+    rowsNeedingSap.length
+      ? loadSapMatrixDefaults(token, itemId, rowsNeedingSap.map((row) => String(row.code)))
+      : Promise.resolve(new Map<string, Record<string, string | number>>()),
+  ]);
+  return table
+    ? await addMatrixTableRows(token, itemId, table, rows, sapDefaults)
+    : await addMatrixRangeRows(
+      token,
+      itemId,
+      sheetName,
+      plan.headers,
+      plan.base_row,
+      plan.base_column,
+      plan.last_data_offset + startOffset,
+      rows,
+      sapDefaults,
+    );
 }
 
 async function queueMatrixPatch(userId: string, rows: MatrixPatchRow[]): Promise<Record<string, unknown>> {
@@ -1008,6 +1050,13 @@ async function securePrepareMatrixPatch(req: Request, jobId: string): Promise<Re
     || !Array.isArray(summary.rows) || !summary.rows.length) {
     throw new Error("Solicitacao indisponivel para backup.");
   }
+  if (summary.backup_name) {
+    return {
+      backup_name: String(summary.backup_name),
+      backup_folder: String(summary.backup_folder || BACKUP_FOLDER_NAME),
+      reused: true,
+    };
+  }
   const token = await graphToken(true);
   const target = await resolveWorkbookTarget(token);
   const backupName = await createWorkbookBackup(token, target);
@@ -1015,6 +1064,38 @@ async function securePrepareMatrixPatch(req: Request, jobId: string): Promise<Re
   const { error: updateError } = await admin.from("sync_jobs").update({ summary: updatedSummary }).eq("id", jobId);
   if (updateError) throw new Error("Backup criado, mas nao foi possivel registrar sua referencia.");
   return { backup_name: backupName, backup_folder: BACKUP_FOLDER_NAME };
+}
+
+async function securePlanMatrixPatch(req: Request, jobId: string): Promise<Record<string, unknown>> {
+  if (!(await hasServiceRole(req))) throw new Error("Acesso de backend obrigatorio.");
+  if (!/^[0-9a-f-]{36}$/i.test(jobId)) throw new Error("Solicitacao invalida.");
+  const admin = createClient(requiredEnv("SUPABASE_URL"), requiredEnv("SUPABASE_SERVICE_ROLE_KEY"), {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const { data: job, error } = await admin.from("sync_jobs").select("id,status,summary").eq("id", jobId).maybeSingle();
+  const summary = (job?.summary || {}) as Record<string, unknown>;
+  if (error || !job || job.status !== "EM_EXECUCAO" || summary.operation !== "MATRIX_PATCH"
+    || !Array.isArray(summary.rows) || !summary.rows.length || !summary.backup_name) {
+    throw new Error("Solicitacao indisponivel para planejamento seguro.");
+  }
+  const plan = await buildMatrixWorkbookPlan(summary.rows as MatrixPatchRow[]);
+  const updatedSummary = { ...summary, matrix_plan: plan };
+  const { error: updateError } = await admin.from("sync_jobs").update({ summary: updatedSummary }).eq("id", jobId);
+  if (updateError) throw new Error("Plano da MATRIZ criado, mas nao foi possivel registra-lo.");
+  return {
+    requested_rows: plan.requested_rows,
+    updates_count: plan.updates.length,
+    missing_count: plan.missing_rows.length,
+  };
+}
+
+function matrixPlanFromSummary(summary: Record<string, unknown>): MatrixWorkbookPlan {
+  const plan = summary.matrix_plan as MatrixWorkbookPlan | undefined;
+  if (!plan || !plan.item_id || plan.sheet_name !== "MATRIZ" || !Array.isArray(plan.updates)
+    || !Array.isArray(plan.missing_rows) || !Array.isArray(plan.headers)) {
+    throw new Error("Plano da MATRIZ ausente ou invalido.");
+  }
+  return plan;
 }
 
 async function secureApplyMatrixPatch(
@@ -1031,23 +1112,63 @@ async function secureApplyMatrixPatch(
   const { data: job, error } = await admin.from("sync_jobs").select("id,status,summary").eq("id", jobId).maybeSingle();
   const summary = (job?.summary || {}) as Record<string, unknown>;
   if (error || !job || job.status !== "EM_EXECUCAO" || summary.operation !== "MATRIX_PATCH"
-    || !Array.isArray(summary.rows) || !summary.rows.length || !summary.backup_name) {
+    || !summary.backup_name) {
     throw new Error("Solicitacao indisponivel para alteracao segura.");
   }
-  const rows = summary.rows as MatrixPatchRow[];
+  const plan = matrixPlanFromSummary(summary);
   const safeStart = Number.isInteger(batchStart) && batchStart >= 0 ? batchStart : 0;
-  const safeSize = Number.isInteger(batchSize) ? Math.min(Math.max(batchSize, 1), 10) : 10;
-  const batchRows = rows.slice(safeStart, safeStart + safeSize);
-  if (!batchRows.length) throw new Error("Lote de alteracao vazio ou fora do limite.");
-  const result = await applyMatrixWorkbookChanges(batchRows);
+  const safeSize = Number.isInteger(batchSize) ? Math.min(Math.max(batchSize, 1), 5) : 5;
+  const batchUpdates = plan.updates.slice(safeStart, safeStart + safeSize);
+  if (!batchUpdates.length) throw new Error("Lote de alteracao vazio ou fora do limite.");
+  const rowsUpdated = await applyMatrixPlanUpdates(plan, batchUpdates);
+  const nextStart = safeStart + batchUpdates.length;
+  return {
+    batch_start: safeStart,
+    batch_size: batchUpdates.length,
+    total_updates: plan.updates.length,
+    next_start: nextStart,
+    has_more: nextStart < plan.updates.length,
+    rows_updated: rowsUpdated,
+    rows_added: 0,
+    sheet_rows_updated: rowsUpdated,
+    backup_name: String(summary.backup_name),
+    backup_folder: String(summary.backup_folder || BACKUP_FOLDER_NAME),
+  };
+}
+
+async function secureAppendMatrixPatch(
+  req: Request,
+  jobId: string,
+  batchStart: number,
+  batchSize: number,
+): Promise<Record<string, unknown>> {
+  if (!(await hasServiceRole(req))) throw new Error("Acesso de backend obrigatorio.");
+  if (!/^[0-9a-f-]{36}$/i.test(jobId)) throw new Error("Solicitacao invalida.");
+  const admin = createClient(requiredEnv("SUPABASE_URL"), requiredEnv("SUPABASE_SERVICE_ROLE_KEY"), {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const { data: job, error } = await admin.from("sync_jobs").select("id,status,summary").eq("id", jobId).maybeSingle();
+  const summary = (job?.summary || {}) as Record<string, unknown>;
+  if (error || !job || job.status !== "EM_EXECUCAO" || summary.operation !== "MATRIX_PATCH"
+    || !summary.backup_name) {
+    throw new Error("Solicitacao indisponivel para inclusao segura.");
+  }
+  const plan = matrixPlanFromSummary(summary);
+  const safeStart = Number.isInteger(batchStart) && batchStart >= 0 ? batchStart : 0;
+  const safeSize = Number.isInteger(batchSize) ? Math.min(Math.max(batchSize, 1), 5) : 5;
+  const batchRows = plan.missing_rows.slice(safeStart, safeStart + safeSize);
+  if (!batchRows.length) throw new Error("Lote de inclusao vazio ou fora do limite.");
+  const rowsAdded = await appendMatrixPlanRows(plan, batchRows, safeStart);
   const nextStart = safeStart + batchRows.length;
   return {
-    ...result,
     batch_start: safeStart,
     batch_size: batchRows.length,
-    total_rows: rows.length,
+    total_missing: plan.missing_rows.length,
     next_start: nextStart,
-    has_more: nextStart < rows.length,
+    has_more: nextStart < plan.missing_rows.length,
+    rows_updated: 0,
+    rows_added: rowsAdded,
+    sheet_rows_updated: rowsAdded,
     backup_name: String(summary.backup_name),
     backup_folder: String(summary.backup_folder || BACKUP_FOLDER_NAME),
   };
@@ -1075,12 +1196,23 @@ Deno.serve(async (req) => {
     if (input.action === "prepare_matrix_patch") {
       return jsonResponse(req, { data: await securePrepareMatrixPatch(req, String(input.job_id || "")) });
     }
+    if (input.action === "plan_matrix_patch") {
+      return jsonResponse(req, { data: await securePlanMatrixPatch(req, String(input.job_id || "")) });
+    }
     if (input.action === "apply_matrix_patch") {
       return jsonResponse(req, { data: await secureApplyMatrixPatch(
         req,
         String(input.job_id || ""),
         Number(input.batch_start ?? 0),
-        Number(input.batch_size ?? 10),
+        Number(input.batch_size ?? 5),
+      ) });
+    }
+    if (input.action === "append_matrix_patch") {
+      return jsonResponse(req, { data: await secureAppendMatrixPatch(
+        req,
+        String(input.job_id || ""),
+        Number(input.batch_start ?? 0),
+        Number(input.batch_size ?? 5),
       ) });
     }
 
