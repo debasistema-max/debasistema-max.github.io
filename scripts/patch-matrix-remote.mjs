@@ -47,15 +47,17 @@ async function importDataset(dataset, sourceName) {
 
 let prepared = null;
 let originalSummary = null;
+let latestSummary = null;
 let patchRows = [];
 try {
   const jobResponse = await fetch(
-    `${supabaseUrl}/rest/v1/sync_jobs?id=eq.${encodeURIComponent(jobId)}&select=id,status,summary`,
+    `${supabaseUrl}/rest/v1/sync_jobs?id=eq.${encodeURIComponent(jobId)}&select=id,status,summary,error_message`,
     { headers },
   );
   if (!jobResponse.ok) throw new Error(`Solicitacao indisponivel (${jobResponse.status}).`);
   const [job] = await jobResponse.json();
   originalSummary = job?.summary || null;
+  latestSummary = originalSummary;
   patchRows = originalSummary?.operation === "MATRIX_PATCH" ? originalSummary.rows : null;
   if (!job || !["SOLICITADO", "FALHOU"].includes(job.status) || !Array.isArray(patchRows) || !patchRows.length) {
     throw new Error("Solicitacao de matriz invalida ou ja processada.");
@@ -63,19 +65,37 @@ try {
 
   await updateJob({ status: "EM_EXECUCAO", started_at: new Date().toISOString(), finished_at: null, error_message: null });
   prepared = await callSyncFunction("prepare_matrix_patch");
-  const plan = await callSyncFunction("plan_matrix_patch");
-  const applied = { rows_updated: patchRows.length, rows_added: 0, sheet_rows_updated: 0 };
-  for (let batchStart = 0; batchStart < Number(plan.updates_count || 0); batchStart += 5) {
-    const batch = await callSyncFunction("apply_matrix_patch", { batch_start: batchStart, batch_size: 5 });
-    applied.rows_added += Number(batch.rows_added || 0);
-    applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
-    console.log(`MATRIZ: alteracoes ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${plan.updates_count} concluidas.`);
-  }
-  for (let batchStart = 0; batchStart < Number(plan.missing_count || 0); batchStart += 5) {
-    const batch = await callSyncFunction("append_matrix_patch", { batch_start: batchStart, batch_size: 5 });
-    applied.rows_added += Number(batch.rows_added || 0);
-    applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
-    console.log(`MATRIZ: inclusoes ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${plan.missing_count} concluidas.`);
+  const downloadOnlyResume = job.status === "FALHOU"
+    && /Arquivo baixado incompleto ou fora do limite|Conteudo XLSX de verificacao invalido/.test(String(job.error_message || ""));
+  const applied = originalSummary?.matrix_write_result || {
+    rows_updated: patchRows.length, rows_added: 0, sheet_rows_updated: 0,
+  };
+  if (!originalSummary?.matrix_write_complete && !downloadOnlyResume) {
+    const plan = await callSyncFunction("plan_matrix_patch");
+    for (let batchStart = 0; batchStart < Number(plan.updates_count || 0); batchStart += 5) {
+      const batch = await callSyncFunction("apply_matrix_patch", { batch_start: batchStart, batch_size: 5 });
+      applied.rows_added += Number(batch.rows_added || 0);
+      applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
+      console.log(`MATRIZ: alteracoes ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${plan.updates_count} concluidas.`);
+    }
+    for (let batchStart = 0; batchStart < Number(plan.missing_count || 0); batchStart += 5) {
+      const batch = await callSyncFunction("append_matrix_patch", { batch_start: batchStart, batch_size: 5 });
+      applied.rows_added += Number(batch.rows_added || 0);
+      applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
+      console.log(`MATRIZ: inclusoes ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${plan.missing_count} concluidas.`);
+    }
+    latestSummary = {
+      ...(originalSummary || {}),
+      operation: "MATRIX_PATCH",
+      rows: patchRows,
+      backup_name: prepared.backup_name,
+      backup_folder: prepared.backup_folder,
+      matrix_write_complete: true,
+      matrix_write_result: applied,
+    };
+    await updateJob({ summary: latestSummary });
+  } else {
+    console.log("MATRIZ: gravacao ja concluida; retomando pela conferencia final.");
   }
 
   const fileResponse = await fetch(`${supabaseUrl}/functions/v1/sync-onedrive`, {
@@ -119,7 +139,7 @@ try {
     await updateJob({
       status: "FALHOU",
       summary: {
-        ...(originalSummary || {}),
+        ...(latestSummary || originalSummary || {}),
         operation: "MATRIX_PATCH",
         ...(patchRows.length ? { rows: patchRows } : {}),
         ...(prepared?.backup_name ? { backup_name: prepared.backup_name, backup_folder: prepared.backup_folder } : {}),

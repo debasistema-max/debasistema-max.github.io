@@ -941,7 +941,9 @@ async function secureWorkbookDownload(req: Request, jobId: string): Promise<Resp
     throw new Error(`Download seguro do OneDrive falhou (${response.status} em ${downloadHost}).`);
   }
   const bytes = await response.arrayBuffer();
-  if (bytes.byteLength !== Number(item.size) || bytes.byteLength > 20_000_000) {
+  const signature = new Uint8Array(bytes.slice(0, 4));
+  const isZip = signature[0] === 0x50 && signature[1] === 0x4b && signature[2] === 0x03 && signature[3] === 0x04;
+  if (!bytes.byteLength || bytes.byteLength > 20_000_000 || !isZip) {
     throw new Error("Arquivo baixado incompleto ou fora do limite.");
   }
   return new Response(bytes, {

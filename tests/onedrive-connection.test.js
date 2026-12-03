@@ -93,6 +93,8 @@ describe('reconexão segura do OneDrive', () => {
     assert.match(syncFunction, /backup_folder: BACKUP_FOLDER_NAME/);
     assert.match(syncFunction, /const RETRYABLE_BATCH_STATUS = new Set\(\[408, 409, 423, \.\.\.RETRYABLE_STATUS\]\)/);
     assert.match(syncFunction, /AbortSignal\.timeout\(25_000\)/);
+    assert.match(syncFunction, /const isZip = signature\[0\] === 0x50/);
+    assert.doesNotMatch(syncFunction, /bytes\.byteLength !== Number\(item\.size\)/);
     assert.match(syncFunction, /plan\.updates\.slice\(safeStart, safeStart \+ safeSize\)/);
     assert.match(syncFunction, /plan\.missing_rows\.slice\(safeStart, safeStart \+ safeSize\)/);
     assert.doesNotMatch(syncFunction, /graph\.microsoft\.com\/v1\.0\/\$batch/);
@@ -115,6 +117,8 @@ describe('reconexão segura do OneDrive', () => {
     assert.ok(patchScript.indexOf('callSyncFunction("plan_matrix_patch")') < patchScript.indexOf('callSyncFunction("apply_matrix_patch",'));
     assert.match(patchScript, /batchStart \+= 5/);
     assert.match(patchScript, /batch_start: batchStart, batch_size: 5/);
+    assert.match(patchScript, /matrix_write_complete/);
+    assert.match(patchScript, /gravacao ja concluida; retomando pela conferencia final/);
     assert.match(syncFunction, /Math\.min\(Math\.max\(batchSize, 1\), 5\)/);
     assert.doesNotMatch(patchScript, /spawnSync|openpyxl|Content-Range|uploadUrl/);
     assert.match(patchScript, /parsePortalWorkbook/);
