@@ -39,9 +39,29 @@ async function callSyncFunction(action, extra = {}) {
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok || result?.error || !result?.data) {
-    throw new Error(result?.error || `${action}: operacao recusada (${response.status}).`);
+    const error = new Error(result?.error || `${action}: operacao recusada (${response.status}).`);
+    error.retryMatrixWrite = result?.retry_matrix_write === true || [504, 546].includes(response.status);
+    throw error;
   }
   return result.data;
+}
+
+async function applyMatrixRow(index, verifyFirst) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const result = await callSyncFunction("apply_matrix_patch", {
+        batch_start: index,
+        batch_size: 1,
+        verify_before_write: verifyFirst || attempt > 0,
+      });
+      if (result.sheet_rows_updated !== 1) throw new Error("Gravacao da linha nao confirmada.");
+      return;
+    } catch (error) {
+      if (attempt >= 2 || !error.retryMatrixWrite) throw error;
+      console.warn(`MATRIZ: conferindo a linha ${index + 1} apos resposta inconclusiva. Tentativa ${attempt + 2} de 3.`);
+      await new Promise((resolve) => setTimeout(resolve, 2_000 * (attempt + 1)));
+    }
+  }
 }
 
 async function importDataset(dataset, sourceName) {
@@ -101,11 +121,12 @@ try {
     latestSummary = (await getJob()).summary;
     const total = plan.updates_count + plan.missing_count;
     await recordProgress("WRITING", { completed: 0, total });
-    for (let batchStart = 0; batchStart < Number(plan.updates_count || 0); batchStart += 5) {
-      const batch = await callSyncFunction("apply_matrix_patch", { batch_start: batchStart, batch_size: 5 });
-      applied.sheet_rows_updated += Number(batch.sheet_rows_updated || 0);
+    const verifyFirst = job.status === "FALHOU" && originalSummary.matrix_progress?.stage === "WRITING";
+    for (let rowIndex = 0; rowIndex < Number(plan.updates_count || 0); rowIndex += 1) {
+      await applyMatrixRow(rowIndex, verifyFirst);
+      applied.sheet_rows_updated += 1;
       await recordProgress("WRITING", { completed: applied.sheet_rows_updated });
-      console.log(`MATRIZ: alteracoes ${batchStart + 1}-${batchStart + Number(batch.batch_size || 0)} de ${plan.updates_count} concluidas.`);
+      console.log(`MATRIZ: linha ${rowIndex + 1} de ${plan.updates_count} confirmada.`);
     }
     for (let batchStart = 0; batchStart < Number(plan.missing_count || 0); batchStart += 5) {
       const batch = await callSyncFunction("append_matrix_patch", { batch_start: batchStart, batch_size: 5 });

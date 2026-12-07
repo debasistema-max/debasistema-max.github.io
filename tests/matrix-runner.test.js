@@ -17,7 +17,9 @@ test('o 1B registra o progresso e só conclui após importar o preço recalculad
   };
   const stages = [];
   const imports = [];
+  const writeAttempts = [];
   t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'warn', () => {});
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const body = JSON.parse(options.body || '{}');
     if (url.includes('/sync_jobs?')) {
@@ -40,6 +42,12 @@ test('o 1B registra o progresso e só conclui após importar o preço recalculad
         return Response.json({ data: { updates_count: 1, missing_count: 0 } });
       case 'apply_matrix_patch':
         assert.deepEqual(job.summary.matrix_plan, { test: true });
+        assert.equal(body.batch_size, 1);
+        assert.equal(body.batch_start, 0);
+        writeAttempts.push(body.verify_before_write);
+        if (writeAttempts.length === 1) {
+          return Response.json({ error: 'Tempo esgotado', retry_matrix_write: true }, { status: 503 });
+        }
         return Response.json({ data: { sheet_rows_updated: 1, batch_size: 1 } });
       case 'download':
         assert.equal(body.recalculate, true);
@@ -63,6 +71,7 @@ test('o 1B registra o progresso e só conclui após importar o preço recalculad
   assert.deepEqual([...new Set(stages.map(({ stage }) => stage))],
     ['BACKUP', 'PLANNING', 'WRITING', 'VERIFYING', 'IMPORTING_PRODUCTS', 'IMPORTING_PRICES']);
   assert.ok(stages.some(({ stage, completed }) => stage === 'WRITING' && completed === 1));
+  assert.deepEqual(writeAttempts, [false, true]);
   assert.deepEqual(imports.map(({ import_kind }) => import_kind), ['PRODUTOS', 'PRECOS']);
   assert.ok(imports[1].rows.some(({ base_price }) => base_price === 100));
   assert.equal(job.status, 'CONCLUIDO');
