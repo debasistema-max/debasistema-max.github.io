@@ -516,6 +516,18 @@ class SupabaseApi {
     return data?.data ?? null;
   }
 
+  async reconcileMatrixPrices(jobId, checkId = null) {
+    const { data, error } = await this.client.functions.invoke('sync-onedrive', {
+      body: {
+        action: checkId ? 'retry_matrix_prices' : 'check_matrix_prices',
+        job_id: jobId,
+        ...(checkId ? { check_id: checkId } : {})
+      }
+    });
+    if (error) throw await invocationError(error);
+    return data?.data;
+  }
+
 }
 
 class DemoApi {

@@ -121,7 +121,8 @@ try {
     latestSummary = (await getJob()).summary;
     const total = plan.updates_count + plan.missing_count;
     await recordProgress("WRITING", { completed: 0, total });
-    const verifyFirst = job.status === "FALHOU" && originalSummary.matrix_progress?.stage === "WRITING";
+    const verifyFirst = Boolean(originalSummary.recovery_job_id)
+      || (job.status === "FALHOU" && originalSummary.matrix_progress?.stage === "WRITING");
     for (let rowIndex = 0; rowIndex < Number(plan.updates_count || 0); rowIndex += 1) {
       await applyMatrixRow(rowIndex, verifyFirst);
       applied.sheet_rows_updated += 1;

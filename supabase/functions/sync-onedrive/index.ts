@@ -1,12 +1,15 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { requireAdmin } from "../_shared/auth.ts";
 import { errorMessage, isOriginAllowed, jsonResponse, preflightResponse } from "../_shared/http.ts";
+import { compareMatrixPrices, isPriceOnlyMatrixPatch } from "./matrix-recovery.mjs";
 
 type GraphItem = {
   id: string;
   name: string;
   size?: number;
   lastModifiedDateTime?: string;
+  eTag?: string;
+  cTag?: string;
   file?: { mimeType?: string };
   folder?: { childCount?: number };
   parentReference?: { driveId?: string; id?: string };
@@ -36,8 +39,9 @@ type MatrixPatchRow = {
   };
 };
 type SyncRequest = {
-  action?: "dispatch" | "dispatch_photos" | "check" | "download" | "prepare_manual_sync" | "validate_matrix" | "inspect_matrix_recovery" | "prepare_matrix_patch" | "plan_matrix_patch" | "apply_matrix_patch" | "append_matrix_patch" | "connect_start" | "connect_complete" | "patch_matrix" | "matrix_patch_status";
+  action?: "dispatch" | "dispatch_photos" | "check" | "download" | "prepare_manual_sync" | "validate_matrix" | "inspect_matrix_recovery" | "prepare_matrix_patch" | "plan_matrix_patch" | "apply_matrix_patch" | "append_matrix_patch" | "connect_start" | "connect_complete" | "patch_matrix" | "matrix_patch_status" | "check_matrix_prices" | "retry_matrix_prices";
   job_id?: string;
+  check_id?: string;
   batch_start?: number;
   batch_size?: number;
   verify_before_write?: boolean;
@@ -168,9 +172,10 @@ async function graphToken(writeAccess = false): Promise<string> {
   }
 }
 
-async function graphJson(url: string, token: string): Promise<Record<string, unknown>> {
+async function graphJson(url: string, token: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const response = await fetchWithRetry(url, {
     cache: "no-store",
+    signal,
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
@@ -717,15 +722,9 @@ async function applyWorkbookUpdates(
   }
 }
 
-async function buildMatrixWorkbookPlan(rows: MatrixPatchRow[]): Promise<MatrixWorkbookPlan> {
-  const sanitized = sanitizeMatrixRows(rows);
-  const token = await graphToken(true);
-  const target = await resolveWorkbookTarget(token);
-  try {
-    const itemId = encodeURIComponent(target.item.id);
-    const sheetName = encodeURIComponent("MATRIZ");
+async function readMatrixLayout(token: string, itemId: string, sheetName: string, signal?: AbortSignal) {
     const used = await graphJson(
-      `${GRAPH_ROOT}/items/${itemId}/workbook/worksheets/${sheetName}/usedRange(valuesOnly=true)?%24select=rowIndex,columnIndex,rowCount,columnCount`, token,
+      `${GRAPH_ROOT}/items/${itemId}/workbook/worksheets/${sheetName}/usedRange(valuesOnly=true)?%24select=rowIndex,columnIndex,rowCount,columnCount`, token, signal,
     );
     const baseRow = Number(used.rowIndex || 0);
     const baseColumn = Number(used.columnIndex || 0);
@@ -739,7 +738,7 @@ async function buildMatrixWorkbookPlan(rows: MatrixPatchRow[]): Promise<MatrixWo
     const headerScanRows = Math.min(rowCount, 50);
     const headerAddress = `${firstColumnLetter}${baseRow + 1}:${lastColumnLetter}${baseRow + headerScanRows}`;
     const headerRange = await graphJson(
-      `${GRAPH_ROOT}/items/${itemId}/workbook/worksheets/${sheetName}/range(address='${headerAddress}')?%24select=values`, token,
+      `${GRAPH_ROOT}/items/${itemId}/workbook/worksheets/${sheetName}/range(address='${headerAddress}')?%24select=values`, token, signal,
     );
     const headerValues = Array.isArray(headerRange.values) ? headerRange.values as unknown[][] : [];
     const headerOffset = headerValues.findIndex((line) => Array.isArray(line) && line.some((value) => CODE_HEADERS.includes(normalizeHeader(value))));
@@ -750,6 +749,34 @@ async function buildMatrixWorkbookPlan(rows: MatrixPatchRow[]): Promise<MatrixWo
     const fieldColumns = Object.fromEntries(Object.entries(MATRIX_FIELDS).map(([field, definition]) => [
       field, headers.findIndex((header) => definition.aliases.includes(header)),
     ]));
+    return { baseRow, baseColumn, rowCount, headerOffset, headers, codeColumn, fieldColumns };
+}
+
+function matrixRevision(item: GraphItem): string {
+  const revision = item.cTag || item.eTag || item.lastModifiedDateTime;
+  if (!revision || !item.size) throw new Error("Nao foi possivel identificar a versao da planilha.");
+  return JSON.stringify([item.id, revision, item.size]);
+}
+
+async function readMatrixRevision(token: string, itemId: string, signal?: AbortSignal): Promise<string> {
+  const item = await graphJson(
+    `${GRAPH_ROOT}/items/${itemId}?%24select=id,cTag,eTag,lastModifiedDateTime,size`, token, signal,
+  ) as GraphItem;
+  return matrixRevision(item);
+}
+
+async function buildMatrixWorkbookPlan(rows: MatrixPatchRow[], expectedRevision?: string): Promise<MatrixWorkbookPlan> {
+  const sanitized = sanitizeMatrixRows(rows);
+  const token = await graphToken(true);
+  const target = await resolveWorkbookTarget(token);
+  if (expectedRevision && matrixRevision(target.item) !== expectedRevision) {
+    throw new Error("A planilha mudou. Confira os precos novamente antes de retomar.");
+  }
+  try {
+    const itemId = encodeURIComponent(target.item.id);
+    const sheetName = encodeURIComponent("MATRIZ");
+    const { baseRow, baseColumn, rowCount, headerOffset, headers, codeColumn, fieldColumns } =
+      await readMatrixLayout(token, itemId, sheetName);
     const sourceRows = new Map<string, number[]>();
     const wantedCodes = new Set(sanitized.map((row) => String(row.code)));
     const codeColumnLetter = excelColumn(baseColumn + codeColumn);
@@ -802,6 +829,9 @@ async function buildMatrixWorkbookPlan(rows: MatrixPatchRow[]): Promise<MatrixWo
       });
     });
 
+    if (expectedRevision && await readMatrixRevision(token, itemId) !== expectedRevision) {
+      throw new Error("A planilha mudou durante o planejamento. Confira os precos novamente.");
+    }
     return {
       item_id: String(target.item.id),
       sheet_name: "MATRIZ",
@@ -856,7 +886,7 @@ async function appendMatrixPlanRows(plan: MatrixWorkbookPlan, rows: MatrixPatchR
     );
 }
 
-async function queueMatrixPatch(userId: string, rows: MatrixPatchRow[]): Promise<Record<string, unknown>> {
+async function queueMatrixPatch(userId: string, rows: MatrixPatchRow[], retry?: { revision: string; jobId: string }): Promise<Record<string, unknown>> {
   if (!MATRIX_PATCH_WRITE_ENABLED) {
     throw new Error("Atualizacao da MATRIZ temporariamente suspensa para proteger a planilha. Restaure a versao anterior no OneDrive.");
   }
@@ -872,12 +902,19 @@ async function queueMatrixPatch(userId: string, rows: MatrixPatchRow[]): Promise
   const token = await graphToken();
   const item = await resolveWorkbook(token);
   if ((item.size ?? 0) <= 0 || (item.size ?? 0) > 20_000_000) throw new Error("Arquivo fora do limite permitido.");
+  if (retry && matrixRevision(item) !== retry.revision) {
+    throw new Error("A planilha mudou. Confira os precos novamente antes de retomar.");
+  }
   const { data: job, error: insertError } = await admin.from("sync_jobs").insert({
     requested_by: userId,
     status: "SOLICITADO",
     source_size: item.size,
     source_modified: item.lastModifiedDateTime ?? null,
-    summary: { operation: "MATRIX_PATCH", rows: sanitized },
+    summary: {
+      operation: "MATRIX_PATCH",
+      rows: sanitized,
+      ...(retry ? { recovery_revision: retry.revision, recovery_job_id: retry.jobId } : {}),
+    },
   }).select("id,status").single();
   if (insertError) throw insertError;
 
@@ -906,10 +943,10 @@ async function queueMatrixPatch(userId: string, rows: MatrixPatchRow[]): Promise
       github_run_id: run.workflow_run_id ?? null, github_run_url: run.html_url ?? null,
     }).eq("id", job.id);
   }
-  return { queued: true, job_id: job.id, status: job.status, operation: "MATRIX_PATCH" };
+  return { queued: true, job_id: job.id, status: job.status, operation: "MATRIX_PATCH", requested_rows: sanitized.length };
 }
 
-async function latestMatrixPatch() {
+async function readLatestMatrixJob() {
   const admin = createClient(requiredEnv("SUPABASE_URL"), requiredEnv("SUPABASE_SERVICE_ROLE_KEY"), {
     auth: { persistSession: false, autoRefreshToken: false },
   });
@@ -918,6 +955,11 @@ async function latestMatrixPatch() {
     .eq("summary->>operation", "MATRIX_PATCH")
     .order("requested_at", { ascending: false }).limit(1).maybeSingle();
   if (error) throw error;
+  return { admin, job };
+}
+
+async function latestMatrixPatch() {
+  const { job } = await readLatestMatrixJob();
   if (!job) return null;
   const { summary, ...status } = job;
   return {
@@ -931,8 +973,105 @@ async function latestMatrixPatch() {
       backup_name: summary.backup_name,
       backup_folder: summary.backup_folder,
       matrix_write_complete: summary.matrix_write_complete,
+      can_check_prices: job.status === "FALHOU" && isPriceOnlyMatrixPatch(summary.rows),
     },
   };
+}
+
+async function failedMatrixPriceJob(jobId: string) {
+  const { admin, job } = await readLatestMatrixJob();
+  if (!job || job.id !== jobId || job.status !== "FALHOU" || !isPriceOnlyMatrixPatch(job.summary.rows)) {
+    throw new Error("A ultima atualizacao nao esta disponivel para conferir somente precos. Atualize o status do 1B.");
+  }
+  return { admin, job, rows: sanitizeMatrixRows(job.summary.rows) };
+}
+
+async function checkMatrixPrices(jobId: string) {
+  const { admin, job, rows } = await failedMatrixPriceJob(jobId);
+  const token = await graphToken();
+  const item = await resolveWorkbook(token);
+  const revision = matrixRevision(item);
+  const signal = AbortSignal.timeout(90_000);
+  const itemId = encodeURIComponent(item.id);
+  const sheetName = "MATRIZ";
+  const layout = await readMatrixLayout(token, itemId, sheetName, signal);
+  const { baseRow, baseColumn, rowCount, headerOffset, codeColumn, fieldColumns } = layout;
+  const priceColumn = fieldColumns.base_price;
+  if (priceColumn < 0) throw new Error("Coluna de preco base nao localizada na MATRIZ.");
+  if (rowCount > 50_000) throw new Error("A MATRIZ excede o limite de linhas da conferencia.");
+
+  const sheetUrl = `${GRAPH_ROOT}/items/${itemId}/workbook/worksheets/${sheetName}`;
+  async function readColumn(column: number, first: number, last: number): Promise<unknown[]> {
+    const letter = excelColumn(baseColumn + column);
+    const address = `${letter}${baseRow + first + 1}:${letter}${baseRow + last + 1}`;
+    const range = await graphJson(`${sheetUrl}/range(address='${address}')?%24select=values`, token, signal);
+    if (!Array.isArray(range.values) || range.values.length !== last - first + 1
+      || range.values.some((row) => !Array.isArray(row) || row.length !== 1)) {
+      throw new Error("O Excel retornou uma coluna incompleta. Tente conferir novamente.");
+    }
+    return range.values.map((row) => row[0]);
+  }
+
+  const wanted = new Set(rows.map((row) => String(row.code)));
+  const pricesByCode = new Map<string, (number | null)[]>();
+  for (let start = headerOffset + 1; start < rowCount; start += 20_000) {
+    const end = Math.min(start + 19_999, rowCount - 1);
+    const codes = (await readColumn(codeColumn, start, end))
+      .map((value) => String(value ?? "").trim().replace(/\.0+$/, ""));
+    const offsets = codes.flatMap((code, offset) => wanted.has(code) ? [offset] : []);
+    if (!offsets.length) continue;
+    const first = offsets[0];
+    const values = await readColumn(priceColumn, start + first, start + offsets[offsets.length - 1]);
+    for (const offset of offsets) {
+      const code = codes[offset];
+      const value = values[offset - first];
+      const current = pricesByCode.get(code) || [];
+      current.push(typeof value === "number" && Number.isFinite(value) ? value : null);
+      pricesByCode.set(code, current);
+    }
+  }
+
+  if (await readMatrixRevision(token, itemId, signal) !== revision) {
+    throw new Error("A planilha mudou durante a conferencia. Tente novamente.");
+  }
+  const comparison = compareMatrixPrices(rows, pricesByCode);
+  const check = {
+    id: crypto.randomUUID(),
+    revision,
+    checked_at: new Date().toISOString(),
+    pending_codes: comparison.filter((row) => row.status === "PENDENTE").map((row) => row.code),
+    has_missing: comparison.some((row) => row.status === "NAO_LOCALIZADO"),
+  };
+  const { data: saved, error } = await admin.from("sync_jobs")
+    .update({ summary: { ...job.summary, price_check: check } })
+    .eq("id", jobId).eq("status", "FALHOU").is("summary->>price_retry_claim", null)
+    .select("id").maybeSingle();
+  if (error || !saved) throw new Error("A solicitacao mudou durante a conferencia. Consulte o status.");
+  return { check_id: check.id, checked_at: check.checked_at, rows: comparison };
+}
+
+async function retryMatrixPrices(userId: string, jobId: string, checkId: string) {
+  const { admin, job, rows } = await failedMatrixPriceJob(jobId);
+  const check = job.summary.price_check;
+  if (!checkId || check?.id !== checkId || typeof check.revision !== "string"
+    || !Array.isArray(check.pending_codes) || check.has_missing) {
+    throw new Error("Confira novamente os precos e resolva os codigos nao localizados.");
+  }
+  const pending = new Set<string>(check.pending_codes);
+  const retryRows = rows.filter((row) => pending.has(String(row.code)));
+  if (!retryRows.length) throw new Error("Os precos ja conferem na MATRIZ.");
+  const { data: claimed, error } = await admin.from("sync_jobs")
+    .update({ summary: { ...job.summary, price_retry_claim: checkId } })
+    .eq("id", jobId).eq("status", "FALHOU").eq("summary->price_check->>id", checkId)
+    .is("summary->>price_retry_claim", null).select("id").maybeSingle();
+  if (error || !claimed) throw new Error("A conferencia mudou ou ja foi usada. Consulte o status.");
+  try {
+    return await queueMatrixPatch(userId, retryRows, { revision: check.revision, jobId });
+  } catch (error) {
+    await admin.from("sync_jobs").update({ summary: job.summary })
+      .eq("id", jobId).eq("summary->>price_retry_claim", checkId);
+    throw error;
+  }
 }
 
 async function hasServiceRole(req: Request): Promise<boolean> {
@@ -1169,7 +1308,9 @@ async function securePlanMatrixPatch(req: Request, jobId: string): Promise<Recor
     || !Array.isArray(summary.rows) || !summary.rows.length || !summary.backup_name) {
     throw new Error("Solicitacao indisponivel para planejamento seguro.");
   }
-  const plan = await buildMatrixWorkbookPlan(summary.rows as MatrixPatchRow[]);
+  const plan = await buildMatrixWorkbookPlan(
+    summary.rows as MatrixPatchRow[], typeof summary.recovery_revision === "string" ? summary.recovery_revision : undefined,
+  );
   const updatedSummary = { ...summary, matrix_plan: plan };
   const { error: updateError } = await admin.from("sync_jobs").update({ summary: updatedSummary }).eq("id", jobId);
   if (updateError) throw new Error("Plano da MATRIZ criado, mas nao foi possivel registra-lo.");
@@ -1312,6 +1453,12 @@ Deno.serve(async (req) => {
     const { user } = await requireAdmin(req);
     if (input.action === "matrix_patch_status") {
       return jsonResponse(req, { data: await latestMatrixPatch() });
+    }
+    if (input.action === "check_matrix_prices") {
+      return jsonResponse(req, { data: await checkMatrixPrices(String(input.job_id || "")) });
+    }
+    if (input.action === "retry_matrix_prices") {
+      return jsonResponse(req, { data: await retryMatrixPrices(user.id, String(input.job_id || ""), String(input.check_id || "")) }, 202);
     }
     if (input.action === "connect_start") return jsonResponse(req, { data: await startMicrosoftConnection() });
     if (input.action === "connect_complete") {

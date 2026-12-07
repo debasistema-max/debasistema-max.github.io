@@ -1,4 +1,4 @@
-import { escapeHtml, formatDateTime, integer } from './utils.js';
+import { escapeHtml, formatDateTime, integer, money } from './utils.js';
 
 const stages = {
   BACKUP: 'Criando backup no OneDrive',
@@ -11,6 +11,27 @@ const stages = {
 
 export function isMatrixPatchActive(job) {
   return ['SOLICITADO', 'EM_EXECUCAO'].includes(job?.status);
+}
+
+export function matrixRecoveryMarkup(job, recovery, busy = false) {
+  if (job?.status !== 'FALHOU' || !job.summary?.can_check_prices) return '';
+  const report = recovery?.jobId === job.id ? recovery : null;
+  const rows = report?.rows || [];
+  const confirmed = rows.filter((row) => row.status === 'CONFIRMADO').length;
+  const pending = rows.filter((row) => row.status === 'PENDENTE').length;
+  const missing = rows.length - confirmed - pending;
+  const labels = { CONFIRMADO: 'Confere', PENDENTE: 'Pendente', NAO_LOCALIZADO: 'Não localizado' };
+  const displayPrice = (value) => typeof value === 'number' ? money(value) : 'Sem preço';
+  return `<section class="matrix-recovery" aria-label="Conferência de preços do lote">
+    <button class="button button-secondary button-small" type="button" data-action="check-matrix-prices" ${busy ? 'disabled' : ''}>${report ? 'Conferir novamente' : 'Conferir preços no OneDrive'}</button>
+    ${report ? `
+      <p role="status">${integer(confirmed)} conferem · ${integer(pending)} pendente(s)${missing ? ` · ${integer(missing)} não localizado(s)` : ''}</p>
+      <div class="table-wrap"><table><thead><tr><th scope="col">Código</th><th scope="col">Na MATRIZ</th><th scope="col">Preço solicitado</th><th scope="col">Situação</th></tr></thead>
+        <tbody>${rows.map((row) => `<tr><th scope="row">${escapeHtml(row.code)}</th><td>${escapeHtml(row.current.length ? row.current.map(displayPrice).join(' / ') : '—')}</td><td>${escapeHtml(displayPrice(row.expected))}</td><td>${labels[row.status] || '—'}</td></tr>`).join('')}</tbody></table></div>
+      ${missing ? '<p>Confira os códigos não localizados na MATRIZ antes de retomar.</p>'
+    : pending ? `<button class="button button-primary button-small" type="button" data-action="retry-matrix-prices" ${busy ? 'disabled' : ''}>Retomar apenas ${integer(pending)} pendente(s)</button>`
+    : '<p>Os preços conferem no OneDrive. Use <strong>Catálogo online → Sincronizar tudo</strong> para atualizar o portal.</p>'}` : ''}
+  </section>`;
 }
 
 export function matrixProgressMarkup(job, connectionError) {

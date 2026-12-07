@@ -5,7 +5,7 @@ import { formatCnpj, isValidCnpj, lookupCnpj } from './lib/cnpj.js';
 import { allowedOrigins, choosePriceTable, resolveCommercialContext } from './lib/commercial-context.js';
 import { normalizeFilterSelection, toggleFilterSelection } from './lib/catalog-filters.js';
 import { parseProductCodes } from './lib/product-codes.js';
-import { isMatrixPatchActive, matrixProgressMarkup } from './lib/matrix-progress.js';
+import { isMatrixPatchActive, matrixProgressMarkup, matrixRecoveryMarkup } from './lib/matrix-progress.js';
 import { state, navigate, persistSessionState, setToast } from './state.js';
 import { STATES, commercialApplicationValues, commercialYearValues, escapeHtml, formatDateTime, integer, money, onlyDigits, stockLevel, stockQuantity } from './lib/utils.js';
 
@@ -19,6 +19,7 @@ let sapValidationResult = null;
 let sapValidationPaste = '';
 let matrixPatchPaste = '';
 let matrixJob = null;
+let matrixRecovery = null;
 let matrixStatusError = false;
 let matrixStatusLoaded = false;
 let matrixStatusRequest = null;
@@ -547,6 +548,7 @@ function matrixPatchPanel() {
       <button class="button button-secondary button-small" type="button" data-action="refresh-matrix-status">Consultar status</button>
     </div>
     <div id="matrix-progress-status" role="status" aria-atomic="true">${matrixStatusLoaded || matrixJob ? matrixProgressMarkup(matrixJob, matrixStatusError) : '<p>Consultando a última atualização…</p>'}</div>
+    <div id="matrix-recovery-view">${matrixRecoveryMarkup(matrixJob, matrixRecovery, state.busy)}</div>
   </section>`;
   return `<section class="panel admin-card admin-wide matrix-patch-card"><div class="section-title"><span>1B</span><div><h2>Atualizar alguns itens da matriz</h2><p>Altere vários itens de uma vez sem substituir a lista completa.</p></div></div>${progress}<details class="matrix-patch-guidance"><summary>Como preparar os dados</summary><span>Código, Descrição, Aplicação, Ano, Categoria, Linha, Marca e Sinônimos.</span><span>Relatórios de preço: utiliza somente o código e a coluna <b>PRC.LIST 02</b> como preço base.</span><span>Códigos ausentes na MATRIZ serão incluídos no mesmo padrão da tabela, usando o Cadastro Item SAP e os dados disponíveis no portal.</span><span>Células vazias mantêm o valor atual. Para apagar um valor, escreva <b>LIMPAR</b>.</span><span>Ao atualizar o OneDrive, o portal cria primeiro uma cópia de segurança datada da planilha.</span><span>Na primeira utilização, clique em <b>Reconectar OneDrive</b> para autorizar a gravação.</span></details><div class="matrix-patch-inputs"><label class="matrix-patch-source"><strong>Enviar arquivo</strong><span>Selecione uma planilha XLSX, XLS ou CSV.</span><input id="matrix-patch-file" type="file" accept=".xlsx,.xls,.csv"></label><label class="matrix-patch-source"><strong>Copiar e colar do Excel</strong><span>Cole a tabela completa ou somente duas colunas: código e preço.</span><textarea id="matrix-patch-paste" rows="6" placeholder="Código&#9;PRC.LIST 02&#10;7175526020&#9;628,00">${escapeHtml(matrixPatchPaste)}</textarea><button class="button button-secondary" type="button" data-action="prepare-matrix-paste" ${state.busy || !matrixPatchPaste.trim() ? 'disabled' : ''}>Preparar dados colados</button></label></div>${preview}</section>`;
 }
@@ -783,6 +785,7 @@ async function initialize() {
       state.listSelection.clear();
       state.profile = null;
       matrixJob = null;
+      matrixRecovery = null;
       matrixStatusLoaded = false;
       matrixStatusError = false;
       matrixStatusRequest = null;
@@ -1054,6 +1057,8 @@ root.addEventListener('click', async (event) => {
   if (action === 'apply-matrix-patch-drive') { await handleMatrixPatch(true); return; }
   if (action === 'prepare-matrix-paste') { await handleMatrixPatchPaste(); return; }
   if (action === 'refresh-matrix-status') { await refreshMatrixStatus(); return; }
+  if (action === 'check-matrix-prices') { await handleMatrixPriceRecovery(); return; }
+  if (action === 'retry-matrix-prices') { await handleMatrixPriceRecovery(true); return; }
   if (action === 'sync-drive') { await handleDriveSync(); return; }
   if (action === 'sync-photos') { await handlePhotoSync(); return; }
   if (action === 'start-onedrive-connection') { await handleStartOneDriveConnection(); return; }
@@ -1417,6 +1422,12 @@ function renderMatrixStatus() {
     panel.innerHTML = markup;
     panel.dataset.renderedStatus = markup;
   }
+  const recoveryView = document.querySelector('#matrix-recovery-view');
+  const recoveryMarkup = matrixRecoveryMarkup(matrixJob, matrixRecovery, state.busy);
+  if (recoveryView && recoveryView.dataset.renderedStatus !== recoveryMarkup) {
+    recoveryView.innerHTML = recoveryMarkup;
+    recoveryView.dataset.renderedStatus = recoveryMarkup;
+  }
   const active = isMatrixPatchActive(matrixJob);
   for (const button of document.querySelectorAll('[data-matrix-can-apply]')) {
     button.disabled = active || state.busy || button.dataset.matrixCanApply !== 'true';
@@ -1430,6 +1441,40 @@ function renderMatrixStatus() {
     syncButton.textContent = catalogActive ? 'Sincronizando…' : 'Sincronizar tudo';
   }
   if (photoButton) photoButton.disabled = active || catalogActive;
+}
+
+async function handleMatrixPriceRecovery(retry = false) {
+  if (state.busy || matrixJob?.status !== 'FALHOU' || !matrixJob.summary?.can_check_prices) return;
+  const jobId = matrixJob.id;
+  const userId = state.profile?.id;
+  const checkId = matrixRecovery?.jobId === jobId ? matrixRecovery.check_id : null;
+  if (retry && !checkId) return;
+  state.busy = true;
+  setToast(retry ? 'Solicitando apenas os preços pendentes…' : 'Conferindo os preços na MATRIZ…', 'info');
+  updateView();
+  try {
+    const result = await api.reconcileMatrixPrices(jobId, retry ? checkId : null);
+    if (state.profile?.id !== userId || matrixJob?.id !== jobId) return;
+    if (retry && result?.job_id) {
+      matrixRecovery = null;
+      matrixJob = { id: result.job_id, status: result.status, summary: { requested_rows: result.requested_rows } };
+      setToast('Retomada solicitada. Acompanhe o progresso no 1B.', 'info');
+      void refreshMatrixStatus();
+    } else if (!retry && Array.isArray(result?.rows)) {
+      matrixRecovery = { ...result, jobId };
+      state.toast = null;
+    } else {
+      throw new Error('O portal não recebeu o resultado da conferência.');
+    }
+  } catch (error) {
+    if (state.profile?.id === userId) setToast(error.message || 'Falha ao conferir os preços da MATRIZ.', 'error');
+  } finally {
+    if (state.profile?.id === userId) {
+      state.busy = false;
+      updateView();
+      if (state.route === 'admin') document.querySelector('#matrix-progress')?.focus();
+    }
+  }
 }
 
 async function refreshMatrixStatus() {
