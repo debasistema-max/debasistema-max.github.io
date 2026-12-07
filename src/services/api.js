@@ -510,6 +510,12 @@ class SupabaseApi {
     return Array.isArray(data) ? (data[0] || null) : data;
   }
 
+  async getMatrixPatchStatus() {
+    const { data, error } = await this.client.functions.invoke('sync-onedrive', { body: { action: 'matrix_patch_status' } });
+    if (error) throw await invocationError(error);
+    return data?.data ?? null;
+  }
+
 }
 
 class DemoApi {
@@ -685,6 +691,7 @@ class DemoApi {
   async requestPhotoSync() { return { queued: true, job_id: 'demo-photos', status: 'SOLICITADO', photos_only: true }; }
   async patchMatrixOneDrive(rows) { return { updated: true, rows_updated: rows.length, backup_name: 'DebaPortal-backup-matriz-demo.xlsx', backup_folder: 'Backup DebaPortal', demo: true }; }
   async getSyncJob() { return { id: 'demo-sync', status: 'CONCLUIDO', summary: { produtos: 5, precos: 5, estoque: 5 }, finished_at: new Date().toISOString() }; }
+  async getMatrixPatchStatus() { return null; }
 }
 
 export const api = config.demoEnabled ? new DemoApi() : (hasSupabaseConfig() ? new SupabaseApi() : null);

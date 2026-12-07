@@ -106,7 +106,9 @@ describe('reconexão segura do OneDrive', () => {
     assert.match(main, /driveResult\?\.backup_folder/);
     assert.ok(main.indexOf('await api.patchMatrixOneDrive') < main.indexOf("await api.importRows('catalog', `partial-matrix:"));
     assert.match(main, /Reconectar OneDrive/);
-    assert.match(main, /Atualização da MATRIZ solicitada/);
+    assert.match(main, /Solicitação registrada. Acompanhe as etapas no 1B/);
+    assert.match(api, /action: 'matrix_patch_status'/);
+    assert.match(syncFunction, /await requireAdmin\(req\);\s*if \(input\.action === "matrix_patch_status"\)/);
     assert.match(main, /job\.summary\?\.operation === 'MATRIX_PATCH'/);
     assert.match(workflow, /matrix_patch:/);
     assert.match(workflow, /matrix_validate:/);

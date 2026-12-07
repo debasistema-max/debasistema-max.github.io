@@ -33,7 +33,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.matrix_patch && 120 || 15 }}
     steps:
       - name: Baixar código
         uses: actions/checkout@v4

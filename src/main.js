@@ -5,6 +5,7 @@ import { formatCnpj, isValidCnpj, lookupCnpj } from './lib/cnpj.js';
 import { allowedOrigins, choosePriceTable, resolveCommercialContext } from './lib/commercial-context.js';
 import { normalizeFilterSelection, toggleFilterSelection } from './lib/catalog-filters.js';
 import { parseProductCodes } from './lib/product-codes.js';
+import { isMatrixPatchActive, matrixProgressMarkup } from './lib/matrix-progress.js';
 import { state, navigate, persistSessionState, setToast } from './state.js';
 import { STATES, commercialApplicationValues, commercialYearValues, escapeHtml, formatDateTime, integer, money, onlyDigits, stockLevel, stockQuantity } from './lib/utils.js';
 
@@ -17,6 +18,11 @@ let sapValidationSession = null;
 let sapValidationResult = null;
 let sapValidationPaste = '';
 let matrixPatchPaste = '';
+let matrixJob = null;
+let matrixStatusError = false;
+let matrixStatusLoaded = false;
+let matrixStatusRequest = null;
+let matrixStatusTimer;
 let adminProductCodes = '';
 const photoCache = new Map();
 const COMMERCIAL_LINES = ['Leve', 'Pesada', 'Utilitário'];
@@ -167,6 +173,7 @@ function renderShell() {
       ${toastMarkup()}
     </div>${photoDialogMarkup()}`;
   void hydrateProductPhotos(root);
+  if (admin && route === 'admin' && !matrixStatusLoaded) void refreshMatrixStatus();
 }
 
 function navButton(route, iconName, label, current) {
@@ -522,6 +529,8 @@ function productsAdminPanel() {
 
 function matrixPatchPanel() {
   const pending = pendingMatrixPatch;
+  const canApply = Boolean(pending?.mergedRows?.length && !pending.missingCodes.length);
+  const applyDisabled = !canApply || state.busy || isMatrixPatchActive(matrixJob);
   const previewRows = pending?.changes?.slice(0, 100) || [];
   const missingNotice = pending?.missingCodes?.length
     ? `<div class="notice notice-error"><strong>${integer(pending.missingCodes.length)} código(s) não encontrado(s)</strong><span>${escapeHtml(pending.missingCodes.slice(0, 20).join(', '))}${pending.missingCodes.length > 20 ? '…' : ''}</span><span>Corrija esses códigos antes de aplicar a atualização.</span></div>`
@@ -530,10 +539,16 @@ function matrixPatchPanel() {
     <div class="matrix-patch-summary"><span><strong>${integer(pending.originalCount)}</strong> itens lidos</span><span><strong>${integer(pending.mergedRows.length)}</strong> itens alterados</span><span><strong>${integer(pending.changes.length)}</strong> campos modificados</span><span><strong>${integer(pending.unchanged)}</strong> sem alteração</span></div>
     <p class="matrix-patch-fields">Colunas reconhecidas: <strong>${escapeHtml(pending.fields.map((field) => field.label).join(', '))}</strong></p>${missingNotice}
     ${previewRows.length ? `<div class="table-wrap"><table class="matrix-patch-table"><thead><tr><th>Código</th><th>Campo</th><th>Antes</th><th>Depois</th></tr></thead><tbody>${previewRows.map((change) => `<tr><td><strong>${escapeHtml(change.code)}</strong></td><td>${escapeHtml(change.field)}</td><td>${escapeHtml(change.before || '—')}</td><td>${escapeHtml(change.after || '—')}</td></tr>`).join('')}</tbody></table></div>${pending.changes.length > previewRows.length ? `<p class="muted">Exibindo as primeiras ${integer(previewRows.length)} alterações de ${integer(pending.changes.length)}.</p>` : ''}` : '<p class="muted">Os valores do arquivo já são iguais aos dados atuais.</p>'}
-    <div class="matrix-patch-actions"><button class="button button-primary" data-action="apply-matrix-patch-drive" ${state.busy || pending.missingCodes.length || !pending.mergedRows.length ? 'disabled' : ''}>${state.busy ? 'Atualizando…' : 'Atualizar portal e OneDrive'}</button><button class="button button-secondary" data-action="apply-matrix-patch" ${state.busy || pending.missingCodes.length || !pending.mergedRows.length || pending.hasBasePrice ? 'disabled' : ''}>Somente portal</button></div>
+    <div class="matrix-patch-actions"><button class="button button-primary" data-action="apply-matrix-patch-drive" data-matrix-can-apply="${canApply}" ${applyDisabled ? 'disabled' : ''}>Atualizar portal e OneDrive</button><button class="button button-secondary" data-action="apply-matrix-patch" data-matrix-can-apply="${canApply && !pending.hasBasePrice}" ${applyDisabled || pending.hasBasePrice ? 'disabled' : ''}>Somente portal</button></div>
     ${pending.hasBasePrice ? '<p class="muted">O preço da LISTA 02 precisa atualizar a MATRIZ no OneDrive para recalcular corretamente as tabelas do portal.</p>' : ''}
-  </div>` : '<p class="muted">Envie uma planilha contendo somente os códigos que o chefe alterou.</p>';
-  return `<section class="panel admin-card admin-wide matrix-patch-card"><div class="section-title"><span>1B</span><div><h2>Atualizar alguns itens da matriz</h2><p>Altere vários itens de uma vez sem substituir a lista completa.</p></div></div><div class="matrix-patch-guidance"><strong>Colunas aceitas</strong><span>Código, Descrição, Aplicação, Ano, Categoria, Linha, Marca e Sinônimos.</span><span>Relatórios de preço: utiliza somente o código e a coluna <b>PRC.LIST 02</b> como preço base.</span><span>Códigos ausentes na MATRIZ serão incluídos no mesmo padrão da tabela, usando o Cadastro Item SAP e os dados disponíveis no portal.</span><span>Células vazias mantêm o valor atual. Para apagar um valor, escreva <b>LIMPAR</b>.</span><span>Ao atualizar o OneDrive, o portal cria primeiro uma cópia de segurança datada da planilha.</span><span>Na primeira utilização, clique em <b>Reconectar OneDrive</b> para autorizar a gravação.</span></div><div class="matrix-patch-inputs"><label class="matrix-patch-source"><strong>Enviar arquivo</strong><span>Selecione uma planilha XLSX, XLS ou CSV.</span><input id="matrix-patch-file" type="file" accept=".xlsx,.xls,.csv"></label><label class="matrix-patch-source"><strong>Copiar e colar do Excel</strong><span>Cole a tabela completa ou somente duas colunas: código e preço.</span><textarea id="matrix-patch-paste" rows="6" placeholder="Código&#9;PRC.LIST 02&#10;7175526020&#9;628,00">${escapeHtml(matrixPatchPaste)}</textarea><button class="button button-secondary" type="button" data-action="prepare-matrix-paste" ${state.busy || !matrixPatchPaste.trim() ? 'disabled' : ''}>Preparar dados colados</button></label></div>${preview}</section>`;
+  </div>` : '';
+  const progress = `<section id="matrix-progress" class="matrix-progress" tabindex="-1" aria-label="Acompanhamento da última atualização 1B">
+    <div class="matrix-progress-toolbar"><h3>Última atualização no OneDrive</h3>
+      <button class="button button-secondary button-small" type="button" data-action="refresh-matrix-status">Consultar status</button>
+    </div>
+    <div id="matrix-progress-status" role="status" aria-atomic="true">${matrixStatusLoaded || matrixJob ? matrixProgressMarkup(matrixJob, matrixStatusError) : '<p>Consultando a última atualização…</p>'}</div>
+  </section>`;
+  return `<section class="panel admin-card admin-wide matrix-patch-card"><div class="section-title"><span>1B</span><div><h2>Atualizar alguns itens da matriz</h2><p>Altere vários itens de uma vez sem substituir a lista completa.</p></div></div>${progress}<details class="matrix-patch-guidance"><summary>Como preparar os dados</summary><span>Código, Descrição, Aplicação, Ano, Categoria, Linha, Marca e Sinônimos.</span><span>Relatórios de preço: utiliza somente o código e a coluna <b>PRC.LIST 02</b> como preço base.</span><span>Códigos ausentes na MATRIZ serão incluídos no mesmo padrão da tabela, usando o Cadastro Item SAP e os dados disponíveis no portal.</span><span>Células vazias mantêm o valor atual. Para apagar um valor, escreva <b>LIMPAR</b>.</span><span>Ao atualizar o OneDrive, o portal cria primeiro uma cópia de segurança datada da planilha.</span><span>Na primeira utilização, clique em <b>Reconectar OneDrive</b> para autorizar a gravação.</span></details><div class="matrix-patch-inputs"><label class="matrix-patch-source"><strong>Enviar arquivo</strong><span>Selecione uma planilha XLSX, XLS ou CSV.</span><input id="matrix-patch-file" type="file" accept=".xlsx,.xls,.csv"></label><label class="matrix-patch-source"><strong>Copiar e colar do Excel</strong><span>Cole a tabela completa ou somente duas colunas: código e preço.</span><textarea id="matrix-patch-paste" rows="6" placeholder="Código&#9;PRC.LIST 02&#10;7175526020&#9;628,00">${escapeHtml(matrixPatchPaste)}</textarea><button class="button button-secondary" type="button" data-action="prepare-matrix-paste" ${state.busy || !matrixPatchPaste.trim() ? 'disabled' : ''}>Preparar dados colados</button></label></div>${preview}</section>`;
 }
 
 function sapStockDisplay(value) {
@@ -569,9 +584,9 @@ function renderAdmin() {
   const storageAlert = databaseBytes >= 400 * 1024 * 1024
     ? '<div class="notice notice-error">O banco atingiu o limite de alerta de 400 MB. Revise versões, índices e retenção antes de novas importações.</div>'
     : '';
-  const syncJob = summary.syncJob;
+  const syncJob = summary.syncJob?.summary?.operation === 'MATRIX_PATCH' ? null : summary.syncJob;
   const syncLabels = { SOLICITADO: 'Solicitada', EM_EXECUCAO: 'Em execução', CONCLUIDO: 'Concluída', FALHOU: 'Falhou' };
-  const syncActive = ['SOLICITADO', 'EM_EXECUCAO'].includes(syncJob?.status);
+  const syncActive = ['SOLICITADO', 'EM_EXECUCAO'].includes(syncJob?.status) || isMatrixPatchActive(matrixJob);
   const selectedTable = state.priceTables.find((table) => table.id === state.priceTableId);
   const syncStatus = syncJob
     ? `<div class="notice ${syncJob.status === 'FALHOU' ? 'notice-error' : ''}"><strong>${escapeHtml(syncLabels[syncJob.status] || syncJob.status)}</strong>${syncJob.summary?.produtos !== undefined ? `<span>${integer(syncJob.summary.produtos)} produto(s)</span>` : ''}${syncJob.summary?.precos !== undefined ? `<span>${integer(syncJob.summary.precos)} preço(s)</span>` : ''}${syncJob.summary?.estoque !== undefined ? `<span>${integer(syncJob.summary.estoque)} registro(s) de estoque</span>` : ''}${syncJob.summary?.fotos !== undefined && syncJob.summary?.fotos !== null ? `<span>${integer(syncJob.summary.fotos)} foto(s) catalogada(s), com busca alternativa para os demais itens</span>` : ''}${syncJob.summary?.aviso_fotos ? `<span>${escapeHtml(syncJob.summary.aviso_fotos)}</span>` : ''}${syncJob.error_message ? `<span>${escapeHtml(syncJob.error_message)}</span>` : ''}</div>`
@@ -685,6 +700,7 @@ async function loadDocuments(shouldRender = true) {
 
 async function loadAdmin() {
   if (state.profile?.role !== 'ADMIN') return;
+  void refreshMatrixStatus();
   state.busy = true; updateView();
   try {
     const [profiles, storage, branches, syncJob, catalog, syncRuns] = await Promise.all([
@@ -762,7 +778,17 @@ async function initialize() {
       if (needsPasswordSetup) { renderPasswordSetup(); return; }
       try { await loadAuthenticatedContext(); renderShell(); }
       catch (error) { setToast(error.message || 'Perfil sem acesso.', 'error'); await api.signOut(); }
-    } else { clearPhotoCache(); state.listSelection.clear(); state.profile = null; renderLogin(); }
+    } else {
+      clearPhotoCache();
+      state.listSelection.clear();
+      state.profile = null;
+      matrixJob = null;
+      matrixStatusLoaded = false;
+      matrixStatusError = false;
+      matrixStatusRequest = null;
+      clearTimeout(matrixStatusTimer);
+      renderLogin();
+    }
   });
 }
 
@@ -1027,6 +1053,7 @@ root.addEventListener('click', async (event) => {
   if (action === 'apply-matrix-patch') { await handleMatrixPatch(); return; }
   if (action === 'apply-matrix-patch-drive') { await handleMatrixPatch(true); return; }
   if (action === 'prepare-matrix-paste') { await handleMatrixPatchPaste(); return; }
+  if (action === 'refresh-matrix-status') { await refreshMatrixStatus(); return; }
   if (action === 'sync-drive') { await handleDriveSync(); return; }
   if (action === 'sync-photos') { await handlePhotoSync(); return; }
   if (action === 'start-onedrive-connection') { await handleStartOneDriveConnection(); return; }
@@ -1382,8 +1409,63 @@ async function handleImport() {
   finally { state.busy = false; updateView(); }
 }
 
+function renderMatrixStatus() {
+  const panel = document.querySelector('#matrix-progress-status');
+  if (!panel) return;
+  const markup = matrixProgressMarkup(matrixJob, matrixStatusError);
+  if (panel.dataset.renderedStatus !== markup) {
+    panel.innerHTML = markup;
+    panel.dataset.renderedStatus = markup;
+  }
+  const active = isMatrixPatchActive(matrixJob);
+  for (const button of document.querySelectorAll('[data-matrix-can-apply]')) {
+    button.disabled = active || state.busy || button.dataset.matrixCanApply !== 'true';
+  }
+  const syncJob = state.adminSummary?.syncJob;
+  const catalogActive = syncJob?.summary?.operation !== 'MATRIX_PATCH' && isMatrixPatchActive(syncJob);
+  const syncButton = document.querySelector('[data-action="sync-drive"]');
+  const photoButton = document.querySelector('[data-action="sync-photos"]');
+  if (syncButton) {
+    syncButton.disabled = active || catalogActive;
+    syncButton.textContent = catalogActive ? 'Sincronizando…' : 'Sincronizar tudo';
+  }
+  if (photoButton) photoButton.disabled = active || catalogActive;
+}
+
+async function refreshMatrixStatus() {
+  if (state.route !== 'admin' || state.profile?.role !== 'ADMIN' || !state.session || matrixStatusRequest) return;
+  clearTimeout(matrixStatusTimer);
+  const request = {};
+  matrixStatusRequest = request;
+  const startingJob = matrixJob;
+  try {
+    const job = await api.getMatrixPatchStatus();
+    if (matrixStatusRequest !== request || matrixJob !== startingJob) return;
+    matrixJob = job;
+    matrixStatusError = false;
+    if (job?.status === 'CONCLUIDO' && isMatrixPatchActive(startingJob) && startingJob.id === job.id) {
+      void api.loadContext().then((context) => {
+        if (matrixJob?.id !== job.id) return;
+        state.lastSync = context.lastSync;
+        state.listSelection.clear();
+      }).catch(() => {});
+    }
+  } catch {
+    if (matrixStatusRequest === request) matrixStatusError = true;
+  } finally {
+    if (matrixStatusRequest === request) {
+      matrixStatusRequest = null;
+      matrixStatusLoaded = true;
+      renderMatrixStatus();
+      if (isMatrixPatchActive(matrixJob) || matrixStatusError) {
+        matrixStatusTimer = setTimeout(refreshMatrixStatus, matrixStatusError ? 15_000 : 5_000);
+      }
+    }
+  }
+}
+
 async function handleMatrixPatch(updateOneDrive = false) {
-  if (!pendingMatrixPatch?.mergedRows?.length || pendingMatrixPatch.missingCodes.length) return;
+  if (state.busy || isMatrixPatchActive(matrixJob) || !pendingMatrixPatch?.mergedRows?.length || pendingMatrixPatch.missingCodes.length) return;
   state.busy = true; updateView();
   let driveResult = null;
   let syncResult = null;
@@ -1391,14 +1473,15 @@ async function handleMatrixPatch(updateOneDrive = false) {
     if (pendingMatrixPatch.hasBasePrice && !updateOneDrive) throw new Error('O preço base precisa ser atualizado na MATRIZ do OneDrive.');
     driveResult = updateOneDrive ? await api.patchMatrixOneDrive(pendingMatrixPatch.driveRows) : null;
     if (driveResult?.queued && driveResult?.job_id) {
-      const jobId = driveResult.job_id;
+      matrixJob = {
+        id: driveResult.job_id,
+        status: 'SOLICITADO',
+        summary: { requested_rows: pendingMatrixPatch.driveRows.length }
+      };
       pendingMatrixPatch = null;
       matrixPatchPaste = '';
-      setToast('Atualização da MATRIZ solicitada. O processamento continuará em segundo plano.', 'success');
-      void pollDriveSync(jobId).catch((error) => {
-        setToast(error.message || 'Não foi possível acompanhar a atualização da MATRIZ.', 'error');
-        updateView();
-      });
+      setToast('Solicitação registrada. Acompanhe as etapas no 1B.', 'info');
+      void refreshMatrixStatus();
       return;
     }
     const result = await api.importRows('catalog', `partial-matrix:${pendingMatrixPatch.fileName}`, pendingMatrixPatch.mergedRows);
@@ -1426,11 +1509,13 @@ async function handleMatrixPatch(updateOneDrive = false) {
       updateView();
     });
   } catch (error) {
+    if (updateOneDrive) void refreshMatrixStatus();
     setToast(driveResult?.updated
       ? `O OneDrive foi atualizado, mas o portal não concluiu. Use Sincronizar tudo para aplicar a planilha. ${error.message || ''}`
       : (error.message || 'Falha ao atualizar os itens da matriz.'), 'error');
   } finally {
     state.busy = false; updateView();
+    if (driveResult?.queued) document.querySelector('#matrix-progress')?.focus();
   }
 }
 

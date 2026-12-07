@@ -36,7 +36,7 @@ type MatrixPatchRow = {
   };
 };
 type SyncRequest = {
-  action?: "dispatch" | "dispatch_photos" | "check" | "download" | "prepare_manual_sync" | "validate_matrix" | "inspect_matrix_recovery" | "prepare_matrix_patch" | "plan_matrix_patch" | "apply_matrix_patch" | "append_matrix_patch" | "connect_start" | "connect_complete" | "patch_matrix";
+  action?: "dispatch" | "dispatch_photos" | "check" | "download" | "prepare_manual_sync" | "validate_matrix" | "inspect_matrix_recovery" | "prepare_matrix_patch" | "plan_matrix_patch" | "apply_matrix_patch" | "append_matrix_patch" | "connect_start" | "connect_complete" | "patch_matrix" | "matrix_patch_status";
   job_id?: string;
   batch_start?: number;
   batch_size?: number;
@@ -858,7 +858,7 @@ async function queueMatrixPatch(userId: string, rows: MatrixPatchRow[]): Promise
   const run = gitHubResponse.status === 204 ? {} : await gitHubResponse.json().catch(() => ({}));
   if (!gitHubResponse.ok) {
     await admin.from("sync_jobs").update({
-      status: "FALHOU", summary: { operation: "MATRIX_PATCH" },
+      status: "FALHOU",
       error_message: `Disparo remoto recusado (${gitHubResponse.status}).`, finished_at: new Date().toISOString(),
     }).eq("id", job.id);
     throw new Error(`GitHub recusou o processamento (${gitHubResponse.status}).`);
@@ -869,6 +869,32 @@ async function queueMatrixPatch(userId: string, rows: MatrixPatchRow[]): Promise
     }).eq("id", job.id);
   }
   return { queued: true, job_id: job.id, status: job.status, operation: "MATRIX_PATCH" };
+}
+
+async function latestMatrixPatch() {
+  const admin = createClient(requiredEnv("SUPABASE_URL"), requiredEnv("SUPABASE_SERVICE_ROLE_KEY"), {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const { data: job, error } = await admin.from("sync_jobs")
+    .select("id,status,requested_at,started_at,finished_at,error_message,summary")
+    .eq("summary->>operation", "MATRIX_PATCH")
+    .order("requested_at", { ascending: false }).limit(1).maybeSingle();
+  if (error) throw error;
+  if (!job) return null;
+  const { summary, ...status } = job;
+  return {
+    ...status,
+    summary: {
+      requested_rows: summary.matrix_progress?.requested_rows ?? summary.rows?.length ?? summary.rows_updated,
+      progress: summary.matrix_progress,
+      rows_updated: summary.rows_updated,
+      rows_added: summary.rows_added,
+      precos: summary.precos,
+      backup_name: summary.backup_name,
+      backup_folder: summary.backup_folder,
+      matrix_write_complete: summary.matrix_write_complete,
+    },
+  };
 }
 
 async function hasServiceRole(req: Request): Promise<boolean> {
@@ -1244,6 +1270,9 @@ Deno.serve(async (req) => {
     }
 
     const { user } = await requireAdmin(req);
+    if (input.action === "matrix_patch_status") {
+      return jsonResponse(req, { data: await latestMatrixPatch() });
+    }
     if (input.action === "connect_start") return jsonResponse(req, { data: await startMicrosoftConnection() });
     if (input.action === "connect_complete") {
       return jsonResponse(req, { data: await completeMicrosoftConnection(String(input.device_code || "")) });
